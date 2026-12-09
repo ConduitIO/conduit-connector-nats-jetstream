@@ -34,6 +34,7 @@ type Writer struct {
 	subject     string
 	publisher   jetstreamPublisher
 	publishOpts []nats.PubOpt
+	ackTimeout  time.Duration
 }
 
 // writerParams is an incoming params for the NewWriter function.
@@ -42,6 +43,7 @@ type writerParams struct {
 	subject       string
 	retryWait     time.Duration
 	retryAttempts int
+	ackTimeout    time.Duration
 }
 
 // getPublishOptions returns a NATS publish options based on the WriterParams's fields.
@@ -70,18 +72,34 @@ func NewWriter(params writerParams) (*Writer, error) {
 		subject:     params.subject,
 		publisher:   jetstream,
 		publishOpts: params.getPublishOptions(),
+		ackTimeout:  params.ackTimeout,
 	}
 
 	return w, nil
 }
 
-// Write synchronously writes a record.
+// write publishes a record and returns only after the stream acknowledged it.
+//
+// Invariant 1: the caller acks a record to Conduit only after write returned
+// nil, that is after the stream's PubAck. A failed or timed-out publish is
+// reported as an error and the record is not counted as written.
 func (w *Writer) write(ctx context.Context, record opencdc.Record) error {
-	//nolint:gocritic // false positive, the fix will create a memory leak
-	publishOpts := append(w.publishOpts, nats.Context(ctx))
-	_, err := w.publisher.Publish(w.subject, record.Bytes(), publishOpts...)
-	if err != nil {
-		return fmt.Errorf("publish sync: %w", err)
+	pubCtx := ctx
+	if w.ackTimeout > 0 {
+		var cancel context.CancelFunc
+		// guard: ack-timeout tests=TestDestination_PausedServerTimesOut
+		// Without a deadline a publish to a server that stopped answering
+		// (half-open connection) blocks the pipeline forever, with no error.
+		pubCtx, cancel = context.WithTimeout(ctx, w.ackTimeout)
+		defer cancel()
+	}
+
+	publishOpts := make([]nats.PubOpt, 0, len(w.publishOpts)+1)
+	publishOpts = append(publishOpts, w.publishOpts...)
+	publishOpts = append(publishOpts, nats.Context(pubCtx))
+
+	if _, err := w.publisher.Publish(w.subject, record.Bytes(), publishOpts...); err != nil {
+		return classifyPublishError(err, w.subject, ctx.Err() != nil)
 	}
 
 	return nil

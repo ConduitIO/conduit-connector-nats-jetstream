@@ -169,7 +169,24 @@ pipeline stops with `parse position` instead of skipping records. Reset its posi
 
 ### Sending messages
 
-The connector currently only supports synchronous message sending.
+The destination publishes each record with a synchronous JetStream publish and waits for the stream's
+acknowledgement (`PubAck`) before it counts the record as written. `Write` returns the number of records stored
+before the first failure, so Conduit acknowledges a record upstream only after the stream stored it, and records
+are stored in the order they were written.
+
+**Delivery semantics: at-least-once.** If the acknowledgement is lost (timeout, connection drop, server restart)
+the record is reported as failed and sent again, so it can be stored twice. It is never reported as written
+without being stored. The connector does not set `Nats-Msg-Id`: record positions are not unique across sources,
+and the stream's duplicate window would silently drop a distinct record that shares a position.
+
+**Errors.** Publish failures carry a stable code:
+
+| code | meaning | what to do |
+| --- | --- | --- |
+| `nats.destination.stream_not_found` | no stream stores the subject | create the stream or correct `subject`; nothing was written for the record |
+| `nats.destination.ack_timeout` | no acknowledgement within `ackTimeout` | check the server and the connection's publish permission; the record may or may not be stored |
+| `nats.destination.publish_rejected` | the server refused the record (stream full with `discard new`, message too large) | check the stream's limits and discard policy |
+| `nats.destination.publish_failed` | any other failure | see the wrapped error |
 
 ### Configuration
 
@@ -187,5 +204,6 @@ The config passed to Configure can contain the following fields.
 | `tls.rootCACertPath`       | A path pointed to a TLS root certificate, provide if you want to verify server’s identity. Must be a valid file path                                                                                                                              | false    |                                    |
 | `maxReconnects`            | Sets the number of NATS server reconnect attempts that will be tried before giving up. If negative, then it will never give up trying to reconnect.                                                                                               | false    | `5`                                |
 | `reconnectWait`            | Sets the time to backoff after attempting a reconnect to a NATS server that the connector was already connected to previously.                                                                                                                    | false    | `5s`                               |
+| `ackTimeout`               | How long one record may wait for the stream's acknowledgement, retries included. Must be greater than 0; when it passes `Write` fails with `nats.destination.ack_timeout` instead of blocking.                                                    | false    | `30s`                              |
 | `retryWait`                | Sets the timeout to wait for a message to be resent, if send fails.                                                                                                                                                                               | false    | `5s`                               |
 | `retryAttempts`            | Sets a numbers of attempts to send a message, if send fails.                                                                                                                                                                                      | false    | `3`                                |

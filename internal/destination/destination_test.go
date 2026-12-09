@@ -56,6 +56,17 @@ func TestDestination_Configure(t *testing.T) {
 			},
 			expectedErr: "config invalid: RetryWait can't be a negative value",
 		},
+		{
+			name: "fail, zero ack timeout (it would let a publish block forever)",
+			args: args{
+				cfg: map[string]string{
+					"urls":       "nats://127.0.0.1:4222",
+					"subject":    "foo",
+					"ackTimeout": "0s",
+				},
+			},
+			expectedErr: "config invalid: AckTimeout must be greater than 0",
+		},
 	}
 
 	for _, tt := range tests {

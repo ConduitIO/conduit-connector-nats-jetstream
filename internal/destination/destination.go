@@ -61,14 +61,10 @@ func (d *Destination) Open(ctx context.Context) error {
 	// Async handlers & callbacks
 	conn.SetErrorHandler(internal.ErrorHandlerCallback(ctx))
 	conn.SetDisconnectErrHandler(internal.DisconnectErrCallback(ctx, func(*nats.Conn) {}))
-	conn.SetReconnectHandler(internal.ReconnectCallback(ctx, func(*nats.Conn) {
-		d.writer, err = NewWriter(writerParams{
-			nc:            d.nc,
-			subject:       d.config.Subject,
-			retryWait:     d.config.RetryWait,
-			retryAttempts: d.config.RetryAttempts,
-		})
-	}))
+	// The JetStream context belongs to the connection and keeps working after
+	// a reconnect, so the writer is not rebuilt there: doing it from the
+	// callback goroutine raced with Write.
+	conn.SetReconnectHandler(internal.ReconnectCallback(ctx, func(*nats.Conn) {}))
 	conn.SetClosedHandler(internal.ClosedCallback(ctx))
 	conn.SetDiscoveredServersHandler(internal.DiscoveredServersCallback(ctx))
 
@@ -77,6 +73,7 @@ func (d *Destination) Open(ctx context.Context) error {
 		subject:       d.config.Subject,
 		retryWait:     d.config.RetryWait,
 		retryAttempts: d.config.RetryAttempts,
+		ackTimeout:    d.config.AckTimeout,
 	})
 	if err != nil {
 		return fmt.Errorf("init jetstream writer: %w", err)
