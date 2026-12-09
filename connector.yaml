@@ -228,6 +228,14 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: ackTimeout
+        description: |-
+          AckTimeout is how long one record may wait for the stream's publish
+          acknowledgement, retries included. When it passes, Write returns an
+          error with code nats.destination.ack_timeout instead of blocking.
+        type: duration
+        default: 30s
+        validations: []
       - name: connectionName
         description: |-
           ConnectionName is the name of the connection that the connector establishes.

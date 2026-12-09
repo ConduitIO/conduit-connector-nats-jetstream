@@ -70,6 +70,20 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+  # A server the destination external-state tests restart and pause, so they
+  # never disturb the shared servers the other suites read.
+  natsdst:
+    image: nats:2.10.20-alpine3.20
+    command: --js --http_port 8222 -sd /data
+    ports:
+      - "4227:4222"
+      - "8227:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
   # 3-node JetStream cluster (profile "cluster"), for the R3 leader-stepdown
   # test: docker compose --profile cluster up -d --wait
   n1:

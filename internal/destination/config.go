@@ -23,6 +23,8 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
+var errNonPositiveAckTimeout = errors.New("AckTimeout must be greater than 0")
+
 var errNegativeRetryWait = errors.New("RetryWait can't be a negative value")
 
 // Config holds destination specific configurable values.
@@ -34,6 +36,10 @@ type Config struct {
 	RetryWait time.Duration `json:"retryWait" default:"5s"`
 	// RetryAttempts is the number of attempts to send a message after a failure.
 	RetryAttempts int `json:"retryAttempts" validate:"greater-than=0" default:"3"`
+	// AckTimeout is how long one record may wait for the stream's publish
+	// acknowledgement, retries included. When it passes, Write returns an
+	// error with code nats.destination.ack_timeout instead of blocking.
+	AckTimeout time.Duration `json:"ackTimeout" default:"30s"`
 }
 
 // Validate is called by the SDK after the configuration is decoded. It
@@ -55,6 +61,10 @@ func (c *Config) Validate(ctx context.Context) error {
 
 	if c.RetryWait < 0 {
 		errs = append(errs, errNegativeRetryWait)
+	}
+
+	if c.AckTimeout <= 0 {
+		errs = append(errs, errNonPositiveAckTimeout)
 	}
 
 	return errors.Join(errs...)
