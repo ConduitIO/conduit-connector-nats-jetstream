@@ -1,8 +1,11 @@
 services:
   nats:
     image: nats:2.10.20-alpine3.20
-    # enable JetStream
-    command: --js --http_port 8222
+    # JetStream, with the server payload limit raised for the large-record
+    # acceptance cases (test/nats-large-payload.conf)
+    command: -c /etc/nats/nats.conf
+    volumes:
+      - ./nats-large-payload.conf:/etc/nats/nats.conf:ro
     ports:
       - "4222:4222"
       - "8222:8222"

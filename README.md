@@ -179,6 +179,11 @@ the record is reported as failed and sent again, so it can be stored twice. It i
 without being stored. The connector does not set `Nats-Msg-Id`: record positions are not unique across sources,
 and the stream's duplicate window would silently drop a distinct record that shares a position.
 
+**Record size.** A record is published as JSON (raw payloads are base64), so it is about a third larger than its
+payload. The server refuses a message above its `max_payload` (1 MB by default); that publish fails with
+`nats.destination.publish_rejected` and the record is not written. Raise `max_payload` on the server if you send
+larger records.
+
 **Errors.** Publish failures carry a stable code:
 
 | code | meaning | what to do |
