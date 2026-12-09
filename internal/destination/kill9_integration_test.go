@@ -29,13 +29,14 @@ import (
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/nats-io/nats.go"
 )
 
 const kill9Env = "NATS_DST_KILL9_HELPER"
 
 // TestDestKill9Helper is the process TestDestination_Kill9 kills: it writes
-// records in batches of 10 and prints ACK <n> after Write returned n records
-// (the count Conduit would ack).
+// records KILL9_START..KILL9_TOTAL-1 in batches of 10 and prints ACK <n> after
+// Write returned n records (the count Conduit would ack), then DONE.
 func TestDestKill9Helper(t *testing.T) {
 	if os.Getenv(kill9Env) == "" {
 		t.Skip("helper process for TestDestination_Kill9")
@@ -50,11 +51,11 @@ func TestDestKill9Helper(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	start, _ := strconv.Atoi(os.Getenv("KILL9_START"))
-	acked := start
-	for {
+	total, _ := strconv.Atoi(os.Getenv("KILL9_TOTAL"))
+	acked, _ := strconv.Atoi(os.Getenv("KILL9_START"))
+	for acked < total {
 		batch := make([]opencdc.Record, 0, 10)
-		for i := 0; i < 10; i++ {
+		for i := 0; i < 10 && acked+i < total; i++ {
 			batch = append(batch, extRecord(acked+i))
 		}
 		n, err := d.Write(ctx, batch)
@@ -64,23 +65,48 @@ func TestDestKill9Helper(t *testing.T) {
 		acked += n
 		fmt.Printf("ACK %d\n", acked)
 	}
+	fmt.Println("DONE")
 }
 
-// TestDestination_Kill9 kills a writing destination with SIGKILL, then
-// replays from the last count Write returned, as Conduit does for the
-// records it did not ack. Invariant 1/3: every record counted before the kill
-// is in the stream; the replay leaves no gap and at most the batch that was in
-// flight is stored twice.
+func dockerKill(t *testing.T, verb string, c string) {
+	t.Helper()
+
+	if out, err := exec.CommandContext(context.Background(), "docker", verb, c).CombinedOutput(); err != nil {
+		t.Fatalf("docker %s: %v: %s", verb, err, out)
+	}
+}
+
+// TestDestination_Kill9 writes a fixed set of 300 records through a helper
+// process that is killed three times, each time in the window between the
+// publish and its PubAck: the server is paused (the publish goes out, no ack
+// can come back), the helper is SIGKILLed, and the server is killed too, so
+// bytes it never read are gone. A destination that counted a record before
+// the PubAck would have counted records that are not stored.
+//
+// After each kill the helper restarts at the last count, as Conduit replays
+// the records it did not ack. Invariants 1 and 3: every counted record is in
+// the stream (lost is computed from the set difference and must be 0), the
+// final count equals the source's record count, and duplicates stay bounded
+// by one in-flight batch per kill.
+//nolint:gocyclo // one linear scenario; splitting it would hide the order of the steps
 func TestDestination_Kill9(t *testing.T) {
+	const total = 300
+
+	c := extContainer(t)
 	js := extStream(t, "DSTKILL", "dst.kill", nil)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	run := func(start int, killAfter int) (acked int) {
+	// run starts the helper at start and returns the last count it printed.
+	// killMidPublish true: after the helper counted 30 more records, pause the
+	// server, give the helper time to publish into the void, SIGKILL it, and
+	// kill the server.
+	run := func(start int, killMidPublish bool) (counted int, done bool) {
 		//nolint:gosec // re-runs this test binary
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDestKill9Helper$", "-test.v")
-		cmd.Env = append(os.Environ(), kill9Env+"=1", "KILL9_SUBJECT=dst.kill", fmt.Sprintf("KILL9_START=%d", start))
+		cmd.Env = append(os.Environ(), kill9Env+"=1", "KILL9_SUBJECT=dst.kill",
+			fmt.Sprintf("KILL9_START=%d", start), fmt.Sprintf("KILL9_TOTAL=%d", total))
 		out, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -88,59 +114,132 @@ func TestDestination_Kill9(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			line := sc.Text()
-			if !strings.HasPrefix(line, "ACK ") {
+		lines := make(chan string, 1024)
+		go func() {
+			sc := bufio.NewScanner(out)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+			close(lines)
+		}()
+
+		counted = start
+		paused := false
+		var pausedAt time.Time
+		for {
+			var line string
+			var ok bool
+			select {
+			case line, ok = <-lines:
+			case <-time.After(500 * time.Millisecond):
+				ok, line = true, ""
+			}
+			if !ok {
+				break
+			}
+			if v, found := strings.CutPrefix(line, "ACK "); found {
+				counted, _ = strconv.Atoi(v)
+			}
+			if line == "DONE" {
+				done = true
+
+				break
+			}
+			if !killMidPublish {
 				continue
 			}
-			acked, _ = strconv.Atoi(strings.TrimPrefix(line, "ACK "))
-			if acked >= start+killAfter {
+			if !paused && counted >= start+30 {
+				dockerKill(t, "pause", c)
+				paused, pausedAt = true, time.Now()
+			}
+			if paused && time.Since(pausedAt) > 1500*time.Millisecond {
 				break
 			}
 		}
-		if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
-			t.Fatal(err)
+		if err := cmd.Process.Signal(syscall.SIGKILL); err != nil && !done {
+			t.Logf("kill helper: %v", err)
 		}
 		_ = cmd.Wait()
+		if paused {
+			dockerKill(t, "kill", c)
+			dockerKill(t, "start", c)
+			waitServer(t)
+		}
 
-		return acked
+		return counted, done
 	}
 
-	acked := 0
+	counted := 0
 	for round := 0; round < 3; round++ {
-		acked = run(acked, 200)
-		stored := storedIndexes(t, js, "DSTKILL")
-		present := map[int]bool{}
-		for _, v := range stored {
-			present[v] = true
+		counted, _ = run(counted, true)
+		stored := map[int]bool{}
+		for _, v := range storedIndexes(t, js, "DSTKILL") {
+			stored[v] = true
 		}
-		for i := 0; i < acked; i++ {
-			if !present[i] {
-				t.Fatalf("round %d: record %d was counted by Write before the kill and is not in the stream", round, i)
+		lost := 0
+		for i := 0; i < counted; i++ {
+			if !stored[i] {
+				lost++
 			}
 		}
-	}
-
-	// Final state: no gap, order kept except for replayed records, and the
-	// duplicates are only the in-flight batches of the kills.
-	stored := storedIndexes(t, js, "DSTKILL")
-	next, dups := 0, 0
-	for _, v := range stored {
-		switch {
-		case v == next:
-			next++
-		case v < next:
-			dups++
-		default:
-			t.Fatalf("record %d stored before %d: gap", v, next)
+		if lost > 0 {
+			t.Fatalf("round %d: %d of %d records counted by Write before the kill are not in the stream", round, lost, counted)
+		}
+		if counted == 0 {
+			t.Fatalf("round %d: nothing was counted, the test proved nothing", round)
 		}
 	}
-	if next < acked {
-		t.Fatalf("stream holds %d distinct records in order, Write counted %d", next, acked)
+
+	counted, done := run(counted, false)
+	if !done || counted != total {
+		t.Fatalf("final run counted %d of %d (done=%v)", counted, total, done)
+	}
+
+	next, dups, lost := 0, 0, 0
+	seen := map[int]bool{}
+	for _, v := range storedIndexes(t, js, "DSTKILL") {
+		if seen[v] {
+			dups++
+		}
+		seen[v] = true
+		if v > next {
+			t.Fatalf("record %d stored before %d: gap", v, next)
+		}
+		if v == next {
+			next++
+		}
+	}
+	for i := 0; i < total; i++ {
+		if !seen[i] {
+			lost++
+		}
+	}
+	if lost > 0 || next != total {
+		t.Fatalf("lost %d of %d records (distinct in order: %d)", lost, total, next)
 	}
 	if dups > 3*10 {
 		t.Fatalf("%d duplicates after 3 kills, want at most one in-flight batch of 10 per kill", dups)
 	}
-	t.Logf("3 kills: counted %d, stored %d distinct, %d duplicates, 0 lost", acked, next, dups)
+	t.Logf("3 kills mid-publish: counted %d of %d, %d lost, %d duplicates", counted, total, lost, dups)
+}
+
+func waitServer(t *testing.T) {
+	t.Helper()
+
+	for i := 0; i < 100; i++ {
+		nc, err := nats.Connect(extURL)
+		if err == nil {
+			js, jerr := nc.JetStream()
+			if jerr == nil {
+				if _, jerr = js.AccountInfo(); jerr == nil {
+					nc.Close()
+
+					return
+				}
+			}
+			nc.Close()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("server did not come back")
 }
