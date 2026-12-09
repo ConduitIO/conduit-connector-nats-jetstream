@@ -53,7 +53,13 @@ func TestDestKill9Helper(t *testing.T) {
 
 	total, _ := strconv.Atoi(os.Getenv("KILL9_TOTAL"))
 	acked, _ := strconv.Atoi(os.Getenv("KILL9_START"))
+	gate := bufio.NewScanner(os.Stdin)
 	for acked < total {
+		if os.Getenv("KILL9_GATE") != "" && !gate.Scan() {
+			// The parent releases one batch per line, so the helper can never
+			// outrun the parent's pause and kill.
+			return
+		}
 		batch := make([]opencdc.Record, 0, 10)
 		for i := 0; i < 10 && acked+i < total; i++ {
 			batch = append(batch, extRecord(acked+i))
@@ -112,6 +118,14 @@ func TestDestination_Kill9(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if killMidPublish {
+			cmd.Env = append(cmd.Env, "KILL9_GATE=1")
+			fmt.Fprintln(in, "GO") // first batch
+		}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -149,9 +163,15 @@ func TestDestination_Kill9(t *testing.T) {
 			if !killMidPublish {
 				continue
 			}
-			if !paused && counted >= start+30 {
+			switch {
+			case strings.HasPrefix(line, "ACK ") && !paused && counted < start+30:
+				fmt.Fprintln(in, "GO")
+			case strings.HasPrefix(line, "ACK ") && !paused:
+				// Pause first, then release the next batch: it is published
+				// into a server that cannot acknowledge it.
 				dockerKill(t, "pause", c)
 				paused, pausedAt = true, time.Now()
+				fmt.Fprintln(in, "GO")
 			}
 			if paused && time.Since(pausedAt) > 1500*time.Millisecond {
 				break
@@ -161,6 +181,10 @@ func TestDestination_Kill9(t *testing.T) {
 			t.Logf("kill helper: %v", err)
 		}
 		_ = cmd.Wait()
+		if killMidPublish && (done || !paused) {
+			t.Fatalf("no kill happened mid-publish (helper done=%v, server paused=%v): the round proves nothing",
+				done, paused)
+		}
 		if paused {
 			dockerKill(t, "kill", c)
 			dockerKill(t, "start", c)
