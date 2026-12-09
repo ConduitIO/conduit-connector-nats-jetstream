@@ -25,6 +25,25 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+  # The server the acceptance suite and the destination tests use. Nothing
+  # restarts or pauses it: the source tests do that to "nats" and "nats29", and
+  # packages run in parallel, so sharing a server made the acceptance suite fail
+  # with "nats: server shutdown" and "consumer not found" at random. The payload
+  # limit is raised for the 1 MiB record cases (test/nats-large-payload.conf).
+  natsquiet:
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/nats.conf
+    volumes:
+      - ./nats-large-payload.conf:/etc/nats/nats.conf:ro
+    ports:
+      - "4228:4222"
+      - "8228:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
   # Older than the minimum supported version, for the refusal test.
   nats28:
     image: nats:2.8.4-alpine3.15

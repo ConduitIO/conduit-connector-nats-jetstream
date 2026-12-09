@@ -50,14 +50,29 @@ func TestAcceptance(t *testing.T) {
 		"subject": "test",
 	}
 
-	sdk.AcceptanceTest(t, driver{
+	sdk.AcceptanceTestV2(t, driver{
 		ConfigurableAcceptanceTestDriver: sdk.ConfigurableAcceptanceTestDriver{
 			Config: sdk.ConfigurableAcceptanceTestDriverConfig{
 				Connector:         Connector,
 				SourceConfig:      sourceCfg,
 				DestinationConfig: destCfg,
 				BeforeTest:        beforeTest(sourceCfg, destCfg),
+				// DST-04 replays records after a kill and must see the duplicates a
+				// lost PubAck can produce, so the driver reads everything back.
+				ReadAllFromSource: true,
 				Skip:              []string{},
+				Capabilities: sdk.AcceptanceCapabilities{
+					Source: sdk.SourceCapabilities{
+						// The source resumes at the stored stream sequence + 1 and reads no
+						// consumer state, so nothing acked is delivered again.
+						ExactResume: true,
+					},
+					Destination: sdk.DestinationCapabilities{
+						// A lost PubAck is retried and can store the record twice; the
+						// destination does not set Nats-Msg-Id (README, Destination).
+						Idempotence: sdk.IdempotenceNo,
+					},
+				},
 				GoleakOptions: []goleak.Option{
 					// nats.go spawns a separate goroutine to process flush requests
 					// and we have no chance to stop it using the library's API
