@@ -90,11 +90,7 @@ func extStream(t *testing.T, name, subject string, mutate func(*nats.StreamConfi
 	return js
 }
 
-func extDestination(t *testing.T, subject string, ackTimeout string) sdk.Destination {
-	t.Helper()
-
-	ctx := context.Background()
-	d := NewDestination()
+func configureExt(ctx context.Context, d sdk.Destination, subject, ackTimeout string) error {
 	cfg := map[string]string{
 		"urls": extURL, "subject": subject, "retryWait": "100ms", "retryAttempts": "2",
 		"maxReconnects": "-1", "reconnectWait": "200ms",
@@ -102,7 +98,16 @@ func extDestination(t *testing.T, subject string, ackTimeout string) sdk.Destina
 	if ackTimeout != "" {
 		cfg["ackTimeout"] = ackTimeout
 	}
-	if err := test.ConfigureDestination(ctx, d, cfg); err != nil {
+
+	return test.ConfigureDestination(ctx, d, cfg)
+}
+
+func extDestination(t *testing.T, subject string, ackTimeout string) sdk.Destination {
+	t.Helper()
+
+	ctx := context.Background()
+	d := NewDestination()
+	if err := configureExt(ctx, d, subject, ackTimeout); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Open(ctx); err != nil {
