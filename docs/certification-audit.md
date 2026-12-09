@@ -30,15 +30,15 @@ BAR = a certification item that is missing.
 
 | ID | Gap | Class | Status |
 | --- | --- | --- | --- |
-| N-1 | `acceptance_test.go` calls `sdk.AcceptanceTest` (suite v1). The bar is `AcceptanceTestV2`. | BAR | PR: acceptance v2 |
-| N-2 | The destination publishes with `nats.Context(ctx)` and no deadline. Against a paused server (`docker pause`, TCP alive, no traffic) `Write` was still blocked after 90 s: the pipeline stalls with no error and no code. No record is acked, so nothing is lost. | LIVE | PR: destination hardening (`ackTimeout`) |
-| N-3 | `Open` registers a reconnect handler that assigns `d.writer` and the `err` variable of `Open` from the NATS callback goroutine while `Write` reads `d.writer`. A failing `NewWriter` there would leave a nil writer and panic the next `Write`. The JetStream context survives a reconnect, so the handler is not needed. The race detector did not flag it in a 3000-record restart run, so the PR carries no failing test for this item. | LIVE | PR: destination hardening |
-| N-4 | Destination errors are `publish sync: ...` strings with no stable code. | BAR (errors are API) | PR: destination hardening |
-| N-5 | The destination has one test that writes one record. No test for: stream deleted (probe: loud, `n=0`), stream full with `discard new` (probe: loud, `n` counts the stored records only), server restart mid-write (probe: 3000 of 3000 stored, in order), paused server (N-2), ordering. | BAR | PR: destination hardening |
-| N-6 | No kill -9 test for the destination. | BAR | PR: destination kill -9 test |
-| N-7 | A publish whose PubAck is lost (timeout, connection drop) is reported as failed and sent again after a restart: a duplicate. At-least-once, not loss. Setting `Nats-Msg-Id` from the record position was considered and rejected: positions are not unique across sources or pipelines, and the stream's duplicate window would silently drop a distinct record that shares a position, which is loss. The destination declares `IdempotenceNo` to the acceptance suite. | none (declared) | README + acceptance claim |
+| N-1 | `acceptance_test.go` calls `sdk.AcceptanceTest` (suite v1). The bar is `AcceptanceTestV2`. | BAR | #227 |
+| N-2 | The destination publishes with `nats.Context(ctx)` and no deadline. Against a paused server (`docker pause`, TCP alive, no traffic) `Write` was still blocked after 90 s: the pipeline stalls with no error and no code. No record is acked, so nothing is lost. | LIVE | #226 |
+| N-3 | `Open` registers a reconnect handler that assigns `d.writer` and the `err` variable of `Open` from the NATS callback goroutine while `Write` reads `d.writer`. A failing `NewWriter` there would leave a nil writer and panic the next `Write`. The JetStream context survives a reconnect, so the handler is not needed. The race detector did not flag it in a 3000-record restart run, so the PR carries no failing test for this item. | LIVE | #226 |
+| N-4 | Destination errors are `publish sync: ...` strings with no stable code. | BAR (errors are API) | #226 |
+| N-5 | The destination has one test that writes one record. No test for: stream deleted (probe: loud, `n=0`), stream full with `discard new` (probe: loud, `n` counts the stored records only), server restart mid-write (probe: 3000 of 3000 stored, in order), paused server (N-2), ordering. | BAR | #226 |
+| N-6 | No kill -9 test for the destination. | BAR | #228 |
+| N-7 | A publish whose PubAck is lost (timeout, connection drop) is reported as failed and sent again after a restart: a duplicate. At-least-once, not loss. Setting `Nats-Msg-Id` from the record position was considered and rejected: positions are not unique across sources or pipelines, and the stream's duplicate window would silently drop a distinct record that shares a position, which is loss. The destination declares `IdempotenceNo` to the acceptance suite. | none (declared) | #226 (README), #227 (claim) |
 | N-8 | No committed benchi configuration or recorded run. | BAR | Not started (see report) |
-| N-9 | README says the destination "only supports synchronous message sending" and states no delivery semantics. | BAR | PR: destination hardening |
+| N-9 | README says the destination "only supports synchronous message sending" and states no delivery semantics. | BAR | #226 |
 | N-10 | Module path, goreleaser, CODEOWNERS, PR template, publish workflow and README links still say `conduitio-labs` after the transfer. | BAR | Not started |
 | N-11 | The `// guard:` markers have no mutation gate in this repo. | BAR | Not started |
 
