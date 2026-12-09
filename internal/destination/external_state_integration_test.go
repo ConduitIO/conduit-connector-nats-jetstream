@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,6 +258,15 @@ func TestDestination_ServerRestart(t *testing.T) {
 	// stored after it, so the restart is certain to overlap the writes.
 	const minimum = 300
 	restartDone := make(chan struct{})
+	var restartErr error
+	var disconnects, reconnects atomic.Int32
+	obs, err := nats.Connect(extURL, nats.MaxReconnects(-1), nats.ReconnectWait(200*time.Millisecond),
+		nats.DisconnectErrHandler(func(*nats.Conn, error) { disconnects.Add(1) }),
+		nats.ReconnectHandler(func(*nats.Conn) { reconnects.Add(1) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obs.Close()
 	container := extContainer(t)
 	errs := 0
 	total := 0
@@ -266,7 +276,7 @@ loop:
 		if i == minimum && total == 0 {
 			total = -1
 			go func() {
-				_ = exec.CommandContext(context.Background(), "docker", "restart", container).Run()
+				restartErr = exec.CommandContext(context.Background(), "docker", "restart", container).Run()
 				close(restartDone)
 			}()
 		}
@@ -293,6 +303,16 @@ loop:
 		i += n
 	}
 
+	// The test proves nothing unless the server really went away and came back.
+	if restartErr != nil {
+		t.Fatalf("docker restart: %v", restartErr)
+	}
+	waitConn(t, func() bool { return reconnects.Load() > 0 })
+	if disconnects.Load() == 0 || reconnects.Load() == 0 {
+		t.Fatalf("no disconnect/reconnect observed (%d/%d): the restart did not happen",
+			disconnects.Load(), reconnects.Load())
+	}
+
 	got := storedIndexes(t, js, "DSTRESTART")
 	next := 0
 	dups := 0
@@ -310,6 +330,62 @@ loop:
 		t.Fatalf("stored %d distinct records in order, want %d", next, total)
 	}
 	t.Logf("write errors during restart: %d, duplicates: %d", errs, dups)
+}
+
+func waitConn(t *testing.T, cond func() bool) {
+	t.Helper()
+
+	for i := 0; i < 100 && !cond(); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestDestination_ReconnectsExhausted: with the default reconnect settings
+// (5 attempts, 5s apart) a server that stays down closes the connection, and
+// Write then fails with nats.destination.publish_failed instead of hanging or
+// counting the record.
+func TestDestination_ReconnectsExhausted(t *testing.T) {
+	extContainer(t)
+	extStream(t, "DSTDOWN", "dst.down", nil)
+
+	ctx := context.Background()
+	d := NewDestination()
+	// maxReconnects and reconnectWait are left at their defaults on purpose.
+	if err := test.ConfigureDestination(ctx, d, map[string]string{
+		"urls": extURL, "subject": "dst.down", "ackTimeout": "3m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Teardown(ctx) }()
+
+	if n, err := d.Write(ctx, []opencdc.Record{extRecord(0)}); err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+
+	c := extContainer(t)
+	if out, err := exec.CommandContext(ctx, "docker", "stop", c).CombinedOutput(); err != nil {
+		t.Fatalf("docker stop: %v: %s", err, out)
+	}
+	defer func() { _ = exec.CommandContext(ctx, "docker", "start", c).Run() }()
+
+	done := make(chan error, 1)
+	var n int
+	go func() {
+		var err error
+		n, err = d.Write(ctx, []opencdc.Record{extRecord(1)})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if n != 0 || codeOf(err) != CodePublishFailed || !errors.Is(err, nats.ErrConnectionClosed) {
+			t.Fatalf("n=%d err=%v, want n=0, %s wrapping ErrConnectionClosed", n, err, CodePublishFailed)
+		}
+	case <-time.After(2 * time.Minute):
+		t.Fatal("Write still blocked after the reconnects should have been exhausted")
+	}
 }
 
 // TestDestination_PreservesOrder: records of one Write call and of
