@@ -88,6 +88,7 @@ func dockerKill(t *testing.T, verb string, c string) {
 // the stream (lost is computed from the set difference and must be 0), the
 // final count equals the source's record count, and duplicates stay bounded
 // by one in-flight batch per kill.
+//
 //nolint:gocyclo // one linear scenario; splitting it would hide the order of the steps
 func TestDestination_Kill9(t *testing.T) {
 	const total = 300
