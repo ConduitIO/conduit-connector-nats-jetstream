@@ -26,8 +26,10 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// TestURL is a URL of a test NATS server.
-var TestURL = "nats://127.0.0.1:4222"
+// TestURL is a URL of a test NATS server that no test restarts or pauses (the
+// compose service natsquiet), so the acceptance suite and the destination
+// tests do not race with the source tests' server restarts.
+var TestURL = "nats://127.0.0.1:4228"
 
 // GetTestConnection returns a connection to a test NATS server.
 func GetTestConnection() (*nats.Conn, error) {
