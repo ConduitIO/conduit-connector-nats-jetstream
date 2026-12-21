@@ -313,3 +313,31 @@ func TestConnect_LateConnectionIsClosed(t *testing.T) {
 		t.Fatal("the connection that completed after ctx ended was not closed")
 	}
 }
+
+// Open gives up after the connect goroutine finished nats.Connect and before it
+// handed the connection over. Ownership is decided by one compare-and-swap, so
+// the goroutine sees it lost and closes the connection.
+func TestConnect_GiveUpBetweenConnectAndHandover(t *testing.T) {
+	is := is.New(t)
+	srv := startFakeNATS(t, fakeNoPong) // the handshake completes
+	entered, release := make(chan struct{}), make(chan struct{})
+	raw := &Source{testAfterConnect: func() {
+		close(entered)
+		<-release
+	}}
+	is.NoErr(test.ConfigureSource(context.Background(), raw,
+		map[string]string{"urls": srv.url(), "stream": "S", "subject": "s.a"}))
+	ctx, cancel := context.WithCancel(context.Background())
+	openDone := make(chan error, 1)
+	go func() { openDone <- raw.Open(ctx, nil) }()
+	<-entered // connected, ownership not decided yet
+	cancel()
+	is.True(<-openDone != nil)
+	close(release)
+	is.NoErr(raw.Teardown(context.Background()))
+	select {
+	case <-srv.clientGone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connection was leaked")
+	}
+}

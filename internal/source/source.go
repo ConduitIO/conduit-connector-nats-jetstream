@@ -63,6 +63,9 @@ type Source struct {
 
 	nc     *nats.Conn
 	closed chan struct{}
+	// testAfterConnect, when set (tests only), runs in the connect goroutine
+	// after nats.Connect returns and before ownership is decided.
+	testAfterConnect func()
 	// connects counts nats.Connect attempts still running, including ones
 	// abandoned when the Open ctx ended.
 	connects sync.WaitGroup
@@ -538,13 +541,24 @@ func (s *Source) connectWithContext(
 		err error
 	}
 	res := make(chan result, 1) // buffered: the goroutine never blocks on send
+	// owner decides, once, who owns the connection: the connect goroutine
+	// delivers it (connectDelivered) or Open gives up on it (connectGaveUp).
+	// The side that loses the compare-and-swap closes the connection.
+	var owner atomic.Int32
 	s.connects.Add(1)
 	go func() {
 		defer s.connects.Done()
 		nc, err := nats.Connect(url, opts...)
-		if nc != nil && abandoned.Load() {
-			nc.Close()
-			nc = nil
+		if s.testAfterConnect != nil {
+			s.testAfterConnect()
+		}
+		// guard: connect-ownership tests=TestConnect_GiveUpBetweenConnectAndHandover
+		if !owner.CompareAndSwap(connectPending, connectDelivered) {
+			if nc != nil {
+				nc.Close()
+			}
+
+			return
 		}
 		res <- result{nc, err}
 	}()
@@ -553,19 +567,24 @@ func (s *Source) connectWithContext(
 		return r.nc, r.err
 	case <-ctx.Done():
 		abandoned.Store(true)
-		// The attempt may have finished in the same instant: close what it
-		// produced.
-		select {
-		case r := <-res:
-			if r.nc != nil {
+		if !owner.CompareAndSwap(connectPending, connectGaveUp) {
+			// The goroutine already took ownership and is delivering:
+			// receive it and close the connection.
+			if r := <-res; r.nc != nil {
 				r.nc.Close()
 			}
-		default:
 		}
 
 		return nil, ctx.Err()
 	}
 }
+
+// Connect ownership states, see connectWithContext.
+const (
+	connectPending int32 = iota
+	connectDelivered
+	connectGaveUp
+)
 
 // subscribeAdvisories subscribes to the stream's restore, delete and create
 // advisories. This is best-effort hardening, never a guarantee: advisories
