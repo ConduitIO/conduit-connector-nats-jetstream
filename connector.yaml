@@ -3,7 +3,7 @@ specification:
   name: nats
   summary: A NATS JetStream source and destination plugin for Conduit, written in Go.
   description: The NATS JetStream connector is one of Conduit plugins. It provides both, a source and a destination NATS JetStream connector.
-  version: (devel)
+  version: v0.4.1
   author: Meroxa, Inc.
   source:
     parameters:
