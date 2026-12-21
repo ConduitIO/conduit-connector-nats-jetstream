@@ -477,13 +477,41 @@ func (s *Source) connect(ctx context.Context) error {
 			logger.Error().Err(err).Msg("NATS error")
 		}),
 	)
-	nc, err := nats.Connect(s.config.ToURL(), opts...)
+	nc, err := connectWithContext(ctx, s.config.ToURL(), opts...)
 	if err != nil {
 		return fmt.Errorf("connect to NATS: %w", err)
 	}
 	s.nc = nc
 
 	return nil
+}
+
+// connectWithContext runs nats.Connect, which takes no context and waits up to
+// its Timeout for every server in the URL list, so that Open returns as soon
+// as ctx ends. SDK v0.18.4 cancels the Open ctx at Teardown and waits for
+// Open. A connection that completes after ctx ended is closed, not leaked.
+func connectWithContext(ctx context.Context, url string, opts ...nats.Option) (*nats.Conn, error) {
+	type result struct {
+		nc  *nats.Conn
+		err error
+	}
+	res := make(chan result, 1) // buffered: the goroutine never blocks on send
+	go func() {
+		nc, err := nats.Connect(url, opts...)
+		res <- result{nc, err}
+	}()
+	select {
+	case r := <-res:
+		return r.nc, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-res; r.nc != nil {
+				r.nc.Close()
+			}
+		}()
+
+		return nil, ctx.Err()
+	}
 }
 
 // subscribeAdvisories subscribes to the stream's restore, delete and create
@@ -507,7 +535,10 @@ func (s *Source) subscribeAdvisories(ctx context.Context) {
 		s.subs = append(s.subs, sub)
 	}
 	// Make sure the server has the subscriptions before the first stream read.
-	_ = s.nc.Flush()
+	// Bounded by ctx: Teardown cancels the Open ctx and waits for Open.
+	fctx, cancel := withDeadline(ctx)
+	defer cancel()
+	_ = s.nc.FlushWithContext(fctx)
 }
 
 func (s *Source) adminErr() error {
