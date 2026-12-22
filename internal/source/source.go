@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/rs/zerolog"
 )
 
 const (
@@ -44,6 +46,9 @@ const (
 	fetchWait = time.Second
 	// closeWait bounds how long Teardown waits for the connection to close.
 	closeWait = 5 * time.Second
+	// connectTimeout bounds nats.Connect per server in the URL list (the
+	// nats.go default, made explicit because Teardown relies on it).
+	connectTimeout = 2 * time.Second
 )
 
 // minServerVersion is the oldest supported NATS server: the ordered consumer
@@ -58,10 +63,19 @@ type Source struct {
 
 	nc     *nats.Conn
 	closed chan struct{}
-	reader *orderedReader
-	v      *verifier
-	subs   []*nats.Subscription
-	buf    []opencdc.Record
+	// testAfterConnect, when set (tests only), runs in the connect goroutine
+	// after nats.Connect returns and before ownership is decided.
+	testAfterConnect func()
+	// testAfterOwn, when set (tests only), runs in the connect goroutine after
+	// it won the ownership and before it hands the connection over.
+	testAfterOwn func()
+	// connects counts nats.Connect attempts still running, including ones
+	// abandoned when the Open ctx ended.
+	connects sync.WaitGroup
+	reader   *orderedReader
+	v        *verifier
+	subs     []*nats.Subscription
+	buf      []opencdc.Record
 
 	// adminEvent holds the first stream advisory seen (best-effort
 	// hardening, see subscribeAdvisories).
@@ -422,6 +436,14 @@ func (s *Source) Ack(context.Context, opencdc.Position) error {
 
 // Teardown closes the connection.
 func (s *Source) Teardown(ctx context.Context) error {
+	// Wait, bounded, for a connect attempt abandoned by a cancelled Open:
+	// it closes its own connection when it ends.
+	waitDone := make(chan struct{})
+	go func() { s.connects.Wait(); close(waitDone) }()
+	select {
+	case <-waitDone:
+	case <-time.After(closeWait):
+	}
 	if s.reader != nil {
 		s.reader.close(ctx)
 	}
@@ -440,21 +462,47 @@ func (s *Source) Teardown(ctx context.Context) error {
 }
 
 func (s *Source) connect(ctx context.Context) error {
-	logger := sdk.Logger(ctx)
 	opts, err := internal.GetConnectionOptions(s.config.Config)
 	if err != nil {
 		return fmt.Errorf("get connection options: %w", err)
 	}
+	// A previous Open's leftovers must not taint this one.
+	s.permViolation.Store(nil)
+	s.disconnectedAt.Store(nil)
+	s.adminEvent.Store(nil)
+
 	s.closed = make(chan struct{})
-	closed := s.closed
-	opts = append(opts,
+	// abandoned is set when this attempt loses the race with ctx: its
+	// handlers must then not touch the Source.
+	abandoned := &atomic.Bool{}
+	opts = append(opts, nats.Timeout(connectTimeout))
+	opts = append(opts, s.handlerOptions(sdk.Logger(ctx), abandoned, s.closed)...)
+	nc, err := s.connectWithContext(ctx, abandoned, s.config.ToURL(), opts...)
+	if err != nil {
+		return fmt.Errorf("connect to NATS: %w", err)
+	}
+	s.nc = nc
+
+	return nil
+}
+
+// handlerOptions returns the connection's event handlers. Once abandoned is
+// set, a handler of that connection does nothing to the Source.
+func (s *Source) handlerOptions(logger *zerolog.Logger, abandoned *atomic.Bool, closed chan struct{}) []nats.Option {
+	return []nats.Option{
 		nats.ClosedHandler(func(*nats.Conn) { close(closed) }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if abandoned.Load() {
+				return
+			}
 			now := time.Now()
 			s.disconnectedAt.Store(&now)
 			logger.Warn().Err(err).Msg("disconnected from NATS")
 		}),
 		nats.ReconnectHandler(func(*nats.Conn) {
+			if abandoned.Load() {
+				return
+			}
 			ev := logger.Warn()
 			if at := s.disconnectedAt.Load(); at != nil {
 				ev = ev.Dur("disconnected_for", time.Since(*at))
@@ -463,6 +511,9 @@ func (s *Source) connect(ctx context.Context) error {
 				"were not received)")
 		}),
 		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
+			if abandoned.Load() {
+				return
+			}
 			if errors.Is(err, nats.ErrPermissionViolation) && sub == nil {
 				msg := err.Error()
 				s.permViolation.Store(&msg)
@@ -476,15 +527,71 @@ func (s *Source) connect(ctx context.Context) error {
 			}
 			logger.Error().Err(err).Msg("NATS error")
 		}),
-	)
-	nc, err := nats.Connect(s.config.ToURL(), opts...)
-	if err != nil {
-		return fmt.Errorf("connect to NATS: %w", err)
 	}
-	s.nc = nc
-
-	return nil
 }
+
+// connectWithContext runs nats.Connect, which takes no context, so that Open
+// returns as soon as ctx ends (SDK v0.18.4 cancels the Open ctx at Teardown
+// and waits for Open). nats.Connect itself is bounded by connectTimeout per
+// server. When ctx wins, the attempt is marked abandoned, a connection that
+// completes later is closed, and Teardown waits (bounded) for the attempt
+// through s.connects.
+func (s *Source) connectWithContext(
+	ctx context.Context, abandoned *atomic.Bool, url string, opts ...nats.Option,
+) (*nats.Conn, error) {
+	type result struct {
+		nc  *nats.Conn
+		err error
+	}
+	res := make(chan result, 1) // buffered: the goroutine never blocks on send
+	// owner decides, once, who owns the connection: the connect goroutine
+	// delivers it (connectDelivered) or Open gives up on it (connectGaveUp).
+	// The side that loses the compare-and-swap closes the connection.
+	var owner atomic.Int32
+	s.connects.Add(1)
+	go func() {
+		defer s.connects.Done()
+		nc, err := nats.Connect(url, opts...)
+		if s.testAfterConnect != nil {
+			s.testAfterConnect()
+		}
+		// guard: connect-ownership tests=TestConnect_GiveUpBetweenConnectAndHandover
+		if !owner.CompareAndSwap(connectPending, connectDelivered) {
+			if nc != nil {
+				nc.Close()
+			}
+
+			return
+		}
+		if s.testAfterOwn != nil {
+			s.testAfterOwn()
+		}
+		res <- result{nc, err}
+	}()
+	select {
+	case r := <-res:
+		return r.nc, r.err
+	case <-ctx.Done():
+		abandoned.Store(true)
+		if !owner.CompareAndSwap(connectPending, connectGaveUp) {
+			// The goroutine already took ownership and is delivering:
+			// receive it and close the connection.
+			// guard: connect-giveup-close tests=TestConnect_GiveUpAfterHandoverStarted
+			if r := <-res; r.nc != nil {
+				r.nc.Close()
+			}
+		}
+
+		return nil, ctx.Err()
+	}
+}
+
+// Connect ownership states, see connectWithContext.
+const (
+	connectPending int32 = iota
+	connectDelivered
+	connectGaveUp
+)
 
 // subscribeAdvisories subscribes to the stream's restore, delete and create
 // advisories. This is best-effort hardening, never a guarantee: advisories
@@ -507,7 +614,10 @@ func (s *Source) subscribeAdvisories(ctx context.Context) {
 		s.subs = append(s.subs, sub)
 	}
 	// Make sure the server has the subscriptions before the first stream read.
-	_ = s.nc.Flush()
+	// Bounded by ctx: Teardown cancels the Open ctx and waits for Open.
+	fctx, cancel := withDeadline(ctx)
+	defer cancel()
+	_ = s.nc.FlushWithContext(fctx)
 }
 
 func (s *Source) adminErr() error {
