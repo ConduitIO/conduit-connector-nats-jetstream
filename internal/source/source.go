@@ -66,6 +66,9 @@ type Source struct {
 	// testAfterConnect, when set (tests only), runs in the connect goroutine
 	// after nats.Connect returns and before ownership is decided.
 	testAfterConnect func()
+	// testAfterOwn, when set (tests only), runs in the connect goroutine after
+	// it won the ownership and before it hands the connection over.
+	testAfterOwn func()
 	// connects counts nats.Connect attempts still running, including ones
 	// abandoned when the Open ctx ended.
 	connects sync.WaitGroup
@@ -560,6 +563,9 @@ func (s *Source) connectWithContext(
 
 			return
 		}
+		if s.testAfterOwn != nil {
+			s.testAfterOwn()
+		}
 		res <- result{nc, err}
 	}()
 	select {
@@ -570,6 +576,7 @@ func (s *Source) connectWithContext(
 		if !owner.CompareAndSwap(connectPending, connectGaveUp) {
 			// The goroutine already took ownership and is delivering:
 			// receive it and close the connection.
+			// guard: connect-giveup-close tests=TestConnect_GiveUpAfterHandoverStarted
 			if r := <-res; r.nc != nil {
 				r.nc.Close()
 			}

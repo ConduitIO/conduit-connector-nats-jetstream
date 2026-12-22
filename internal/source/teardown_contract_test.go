@@ -341,3 +341,32 @@ func TestConnect_GiveUpBetweenConnectAndHandover(t *testing.T) {
 		t.Fatal("the connection was leaked")
 	}
 }
+
+// Open gives up after the connect goroutine won ownership but before the
+// hand-over: Open loses the compare-and-swap and must close the connection it
+// receives.
+func TestConnect_GiveUpAfterHandoverStarted(t *testing.T) {
+	is := is.New(t)
+	srv := startFakeNATS(t, fakeNoPong) // the handshake completes
+	entered, release := make(chan struct{}), make(chan struct{})
+	raw := &Source{testAfterOwn: func() {
+		close(entered)
+		<-release
+	}}
+	is.NoErr(test.ConfigureSource(context.Background(), raw,
+		map[string]string{"urls": srv.url(), "stream": "S", "subject": "s.a"}))
+	ctx, cancel := context.WithCancel(context.Background())
+	openDone := make(chan error, 1)
+	go func() { openDone <- raw.Open(ctx, nil) }()
+	<-entered // the goroutine owns the connection and has not sent it
+	cancel()
+	time.Sleep(200 * time.Millisecond) // let Open lose the CAS and block on the receive
+	close(release)
+	is.True(<-openDone != nil)
+	is.NoErr(raw.Teardown(context.Background()))
+	select {
+	case <-srv.clientGone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open did not close the connection it received after giving up")
+	}
+}
